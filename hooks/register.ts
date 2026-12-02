@@ -638,8 +638,7 @@ const TASK_ID = /<task-id>([^<]+)<\/task-id>/g
 
 // Whether a notice names the task id as a whole word ("b1" is not in "b12").
 export function mentions(text: string, id: string): boolean {
-  const esc = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  return new RegExp(`(^|[^A-Za-z0-9_-])${esc}($|[^A-Za-z0-9_-])`).test(text)
+  return new RegExp(`(^|[^A-Za-z0-9_-])${escape(id)}($|[^A-Za-z0-9_-])`).test(text)
 }
 
 // The background tasks the conversation shows running: started from row `from` on, with no notice
@@ -776,16 +775,18 @@ function folderTopic(name: string): string | null {
   return name.startsWith('.') ? null : cleanTopic(name, null, 'last', maxWords)
 }
 
-const gitDirs = new Map<string, boolean>()
+// Folders found to hold a `.git`. Only a found one is kept: a folder without one is looked at again,
+// so a repository made during the session is seen. (adopt() clears both caches.)
+// shortcut: a folder without .git costs one exists call per check, up to ~360 at a topic check;
+// cache misses for a few minutes if that shows up as slow.
+const gitDirs = new Set<string>()
 let workspace: { root: string; is: boolean } | undefined
 
 async function hasGit($: Engine, dir: string): Promise<boolean> {
-  let v = gitDirs.get(dir)
-  if (v === undefined) {
-    v = await $.fs.exists(`${dir}/.git`).catch(() => false)
-    gitDirs.set(dir, v)
-  }
-  return v
+  if (gitDirs.has(dir)) return true
+  const found = await $.fs.exists(`${dir}/.git`).catch(() => false)
+  if (found) gitDirs.add(dir)
+  return found
 }
 
 // A root that holds projects of its own (a folder in it has .git, the root none): each folder in it
@@ -928,14 +929,20 @@ async function askModel($: Engine, st: Style, current: string | null, lines: str
 
 // ---- the topic ------------------------------------------------------------------------------
 
-// /topic off or on: the last such command in the transcript. Off only when it says so.
+// /topic off or on: the last such command in the transcript. Off only when it says so. Only the
+// local-command row Claude Code writes for the command counts, not a tool result or a reply that
+// quotes it.
 export function lastTopicCommand(rows: string): boolean | null {
   let off: boolean | null = null
   for (const l of rows.split('\n')) {
     if (!l.includes(TOPIC_ROW)) continue
-    const m = /<command-args>\s*(\w+)/.exec(l)
-    if (m?.[1] === 'off') off = true
-    else if (m?.[1] === 'on') off = false
+    try {
+      const row = JSON.parse(l)
+      if (row?.type !== 'system' || row.subtype !== 'local_command' || row.isSidechain === true || typeof row.content !== 'string') continue
+      const m = /<command-args>\s*(\w+)/.exec(row.content)
+      if (m?.[1] === 'off') off = true
+      else if (m?.[1] === 'on') off = false
+    } catch {}
   }
   return off
 }
@@ -953,7 +960,7 @@ function askedKey(id: string): string {
 }
 
 // Drops everything in the store but the last model checks of the last KEEP_DAYS (and so whatever
-// an earlier version kept).
+// an earlier version kept), and the wake files of sessions untouched for that long.
 async function prune($: Engine): Promise<void> {
   const cutoff = (await $.clock.now()) - KEEP_DAYS * 24 * 60 * 60 * 1000
   for (const key of await $.store.keys()) {
@@ -961,6 +968,15 @@ async function prune($: Engine): Promise<void> {
     if (key === STYLES_KEY) continue
     if (!key.startsWith('asked:') || typeof v !== 'number' || v < cutoff) await $.store.delete(key)
   }
+  const config = await configDir($)
+  if (!config) return
+  const dir = `${config}/nametag/wake`
+  try {
+    for (const f of await $.fs.list(dir)) {
+      // shortcut: `rm` only (the API has no delete), so on Windows the files stay; use $.fs's delete once it has one
+      if (f.kind === 'file' && f.mtimeMs < cutoff) await $.process.run(['rm', '-f', `${dir}/${f.name}`], { timeoutMs: 10000 }).catch(() => {})
+    }
+  } catch {} // no such folder: no wake file was ever written
 }
 
 // The person's name under the mark and the topic now on it, read right then. Null: unnamed or unreadable.
@@ -1047,6 +1063,8 @@ async function adopt($: Engine, st: Style): Promise<void> {
   stuck = ''
   wakePending = false
   settled = { key: '', level: -1 }
+  gitDirs.clear()
+  workspace = undefined
 }
 
 // ---- hooks ---------------------------------------------------------------------------------

@@ -22,7 +22,9 @@ function world(on: any, opts: { name?: string; size?: number; env?: Record<strin
     blocked: false, failRenames: 0, logs: [] as string[], store: new Map<string, unknown>(), gate: undefined as Promise<void> | undefined, id: ID,
     modelGate: undefined as Promise<void> | undefined, modelRefuses: false,
     agents: [] as { id: string; status: string }[], results: {} as Record<string, unknown>, agentLists: 0,
-    git: new Set<string>(), files: new Map<string, string>(), dirs: {} as Record<string, string[]>, messages: [] as { role: string; text: string }[],
+    git: new Set<string>(), files: new Map<string, string>(), dirs: {} as Record<string, string[]>,
+    listed: {} as Record<string, { name: string; mtimeMs: number }[]>, removed: [] as string[], // files in a folder, and those `rm` was asked to delete
+    messages: [] as { role: string; text: string }[],
     answers: [] as string[], calls: [] as { effort?: string; maxTokens?: number }[], asks: 0, prompts: [] as string[], tails: 0,
     metaAt: 0, // when set, each rename also adds the meta row Claude Code writes after one, at this time
     localAt: 0, // when set, each rename also adds the /rename rows Claude Code writes before its title, at this time
@@ -71,6 +73,11 @@ function world(on: any, opts: { name?: string; size?: number; env?: Record<strin
   on('fs.exists', (_: unknown, e: { path: string }) => ({ value: e.path === pathOf() || w.files.has(e.path) || w.git.has(e.path.replace(/^.*\/(?=[A-Za-z]:\/)/, '')) }))
   on('fs.write', (_: unknown, e: { path: string; text: string }) => { w.files.set(e.path, e.text); return { value: undefined } })
   on('fs.list', (_: unknown, e: { path: string }) => {
+    // the wake folder (listed once at each start, to prune it) isn't counted: `lists` counts the scans for a transcript and for projects
+    if (e.path.endsWith('/nametag/wake')) {
+      if (w.listed[e.path]) return { value: w.listed[e.path]!.map(f => ({ kind: 'file', size: 1, isLink: false, ...f })) }
+      throw new Error('ENOENT')
+    }
     w.lists++
     if (w.dirs[e.path]) return { value: w.dirs[e.path]!.map(name => ({ name, kind: 'dir', size: 0, mtimeMs: 0, isLink: false })) }
     if (e.path !== `${CONFIG}/projects`) throw new Error('ENOENT')
@@ -80,6 +87,11 @@ function world(on: any, opts: { name?: string; size?: number; env?: Record<strin
     if (e.argv[0] === 'tail') {
       w.tails++
       return { value: { exitCode: 0, stdout: w.text.slice(-Number(e.argv[2])), stderr: '' } }
+    }
+    if (e.argv[0] === 'rm') {
+      w.removed.push(e.argv.at(-1)!)
+      w.files.delete(e.argv.at(-1)!)
+      return { value: { exitCode: 0, stdout: '', stderr: '' } }
     }
     w.greps++
     const needle = e.argv[0] === 'grep' ? e.argv[3]! : '"type":"custom-title"'
@@ -109,20 +121,15 @@ function world(on: any, opts: { name?: string; size?: number; env?: Record<strin
   return w
 }
 
-// The store's keys other than the saved last activity.
+// The store's keys other than the saved options.
 function marks(w: { store: Map<string, unknown> }) {
-  return [...w.store.keys()].filter(k => !k.startsWith('seen:') && k !== 'styles')
+  return [...w.store.keys()].filter(k => k !== 'styles')
 }
 
 // The person types /rename.
 async function personRename($: any, name: string) {
   await $.command.run({ command: 'rename', args: name, origin: { kind: 'composer' } })
   await settle()
-}
-
-// A record as the mod keeps it while a session is marked.
-function preset(_w: unknown, _id: string, _set: string, _base: string, _at = 1_000_000) {
-  // 0.14: no record is kept; the name itself says it all
 }
 
 // Lets the rename jobs the mod queued without waiting for them run to their end.
@@ -464,7 +471,6 @@ test('a transcript not found is searched for at most every 10 minutes', async ($
 test('the mark is rebuilt from the name under it when the style changes', { options: { brackets: '[]' } }, async ($, on) => {
   const clock = mock.clock(on, { now: 1_000_000 })
   const w = world(on, { name: '💤 - Builder' }) // set by this mod under another style
-  preset(w, ID, '💤 - Builder', 'Builder')
   await start($)
   await clock.advance(3 * HOUR + MIN)
   await turn($, 't1')
@@ -474,7 +480,6 @@ test('the mark is rebuilt from the name under it when the style changes', { opti
 test('a mark set under another style comes off', { options: { position: 'end' } }, async ($, on) => {
   mock.clock(on, { now: 1_000_000 })
   const w = world(on, { name: '(💤💤) | Builder' })
-  preset(w, ID, '(💤💤) | Builder', 'Builder')
   await start($)
   await turn($, 't1')
   expect(w.renames).toEqual(['Builder'])
@@ -492,7 +497,6 @@ test('a mark typed by hand is read as a mark: marks never stack', async ($, on) 
 test('a headless turn clears a mark but never sets one', async ($, on) => {
   const clock = mock.clock(on, { now: 1_000_000 })
   const w = world(on, { name: '💤 Builder' })
-  preset(w, ID, '💤 Builder', 'Builder')
   await start($, false)
   await turn($, 't1')
   await clock.advance(30 * MIN)
@@ -506,7 +510,6 @@ test('switching sessions reads the new one', async ($, on) => {
   await turn($, 't1')
   w.id = 'bbbbbbbb-0000-4000-8000-000000000002'
   w.title('💤 Other')
-  preset(w, w.id, '💤 Other', 'Other')
   await turn($, 't2')
   expect(w.renames).toEqual(['Other'])
 })
@@ -528,7 +531,6 @@ test('renamed from the app while marked: once noticed, the new name gets the mar
 test('a session that starts marked, with no saved activity, is woken at once, without a turn', async ($, on) => {
   const clock = mock.clock(on, { now: 1_000_000 })
   const w = world(on, { name: '💤💤 Builder' })
-  preset(w, ID, '💤💤 Builder', 'Builder')
   await start($)
   await clock.advance(MIN)
   expect(w.renames).toEqual(['Builder'])
@@ -649,7 +651,6 @@ test('a reload reads the last activity from the transcript, so the idle time run
 test('a session renamed while it was closed keeps that name at start', async ($, on) => {
   const clock = mock.clock(on, { now: 1_000_000 })
   const w = world(on, { name: '💤 Builder' })
-  preset(w, ID, '💤 Builder', 'Builder')
   w.title('Fresh name') // e.g. resumed with --name
   await start($)
   await clock.advance(MIN)
@@ -768,6 +769,26 @@ test('the store keeps only recent model-check times; anything else is dropped', 
   w.store.set('asked:new', 99 * 24 * HOUR)
   await start($)
   expect([...w.store.keys()].sort()).toEqual(['asked:new', 'styles'])
+})
+
+test('wake files untouched for 90 days are removed at start, newer ones stay', async ($, on) => {
+  mock.clock(on, { now: 100 * 24 * HOUR })
+  const w = world(on, { name: 'Builder' })
+  const dir = `${CONFIG}/nametag/wake`
+  w.listed[dir] = [{ name: 'old', mtimeMs: 5 * 24 * HOUR }, { name: 'edge', mtimeMs: 10 * 24 * HOUR + 1 }, { name: 'new', mtimeMs: 99 * 24 * HOUR }]
+  for (const f of w.listed[dir]!) w.files.set(`${dir}/${f.name}`, '')
+  await start($)
+  expect(w.removed).toEqual([`${dir}/old`])
+  expect([...w.files.keys()].filter(p => p.startsWith(dir)).sort()).toEqual([`${dir}/edge`, `${dir}/new`])
+})
+
+test('no wake folder (the hook was never used): start goes on and renames', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const w = world(on, { name: 'Builder' }) // listing the wake folder fails in the fake
+  await start($)
+  await clock.advance(11 * MIN)
+  expect(w.removed).toEqual([])
+  expect(w.renames).toEqual(['💤 Builder'])
 })
 
 test('options changed: a mark set under the old ones comes off exactly, not stacked, and the name\'s own emoji stays', { options: { brackets: '()', level1_emoji: '🫪', level2_emoji: '🫪', level3_emoji: '🫪' } }, async ($, on) => {
@@ -1338,10 +1359,19 @@ test('the name taken apart: mark, topic, and a mark of another style', async () 
 })
 
 test('/topic off or on: the last such command in the transcript', async () => {
-  const row = (a: string) => JSON.stringify({ type: 'system', content: `<command-name>/topic</command-name>\n<command-args>${a}</command-args>` })
+  const text = (a: string) => `<command-name>/topic</command-name>\n<command-args>${a}</command-args>`
+  const row = (a: string) => JSON.stringify({ type: 'system', subtype: 'local_command', content: text(a) })
   expect(lastTopicCommand([row('off'), row('on'), row('off')].join('\n'))).toBe(true)
   expect(lastTopicCommand(row('on'))).toBe(false)
   expect(lastTopicCommand('nothing')).toBe(null)
+  // text that only carries the command is not the command: a tool result (a file or search output
+  // showing it), a reply quoting it, a subagent's row, or a row that isn't JSON
+  const result = JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't1', content: text('off') }] } })
+  const reply = JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: text('off') }] } })
+  const side = JSON.stringify({ type: 'system', subtype: 'local_command', isSidechain: true, content: text('off') })
+  const lines = [row('on'), result, reply, side, `not json ${text('off')}`].join('\n')
+  expect(lastTopicCommand(lines)).toBe(false)
+  expect(lastTopicCommand([result, reply, side].join('\n'))).toBe(null)
 })
 
 test('topic: off by default, no path noted and no model call', async ($, on) => {
@@ -1369,7 +1399,20 @@ test('topic: paths outside the root count by their repository; separator and bra
   expect(w.renames).toEqual(['Builder | [render]'])
 })
 
-test('topic: scattered paths lead nowhere, so the model decides', { options: TOPIC }, async ($, on) => {
+test('topic: a folder with no .git is looked at again, so a repository made during the session is seen', { options: TOPIC }, async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const w = world(on, { name: 'Builder' })
+  await start($)
+  await edit($, '/opt/render/server.py')
+  await edit($, '/opt/render/lib/x.py', 'Write')
+  await turns($, clock, 3) // no repository yet: no project, and the model has no answer
+  expect(w.renames).toEqual([])
+  w.git.add('/opt/render/.git') // git init
+  await turns($, clock, 1, 10)
+  expect(w.renames).toEqual(['Builder [render]'])
+})
+
+test('topic: scattered paths lead nowhere, so the model decides',{ options: TOPIC }, async ($, on) => {
   const clock = mock.clock(on, { now: 1_000_000 })
   const w = world(on, { name: 'Builder' })
   workspace(w)

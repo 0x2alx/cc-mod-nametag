@@ -36,10 +36,10 @@ To try it from a local copy without installing, run `claude --plugin-dir /path/t
 
 ## Options
 
-Set them in the plugin's menu: run `/plugin`, pick **nametag**, then **Configure options**. A change made there reloads the mod with the new options. From a shell, `claude plugin configure nametag` lists them, and `--values-stdin` saves new values:
+Set them in the plugin's menu: run `/plugin`, pick **nametag**, then **Configure options**. A change made there reloads the mod with the new options. From a shell, `claude plugin configure nametag@cc-mod-nametag` lists them, and `--values-stdin` saves new values (give them as strings; numbers are stored as numbers):
 
 ```
-echo '{"level1_minutes": "15", "topic": "on"}' | claude plugin configure nametag --values-stdin
+echo '{"level1_minutes": "15", "topic": "on"}' | claude plugin configure nametag@cc-mod-nametag --values-stdin
 ```
 
 They can also go in your user settings (`~/.claude/settings.json`, inside its top-level object), under the plugin's id; a session reads that file when it starts:
@@ -148,8 +148,10 @@ To use it, copy the script somewhere stable and add it to your settings (`~/.cla
 
 ```bash
 mkdir -p ~/.claude/hooks
-curl -fsSL https://raw.githubusercontent.com/0x2alx/cc-mod-nametag/main/extras/wake-hook.sh -o ~/.claude/hooks/nametag-wake.sh
+curl -fsSL https://raw.githubusercontent.com/0x2alx/cc-mod-nametag/v0.20.1/extras/wake-hook.sh -o ~/.claude/hooks/nametag-wake.sh
 ```
+
+The URL names a release (`v0.20.1`), so you get the script that release was tested with. The script is a copy: after updating the mod, download it again from the tag of the version you installed (see [Update](#update-and-uninstall)).
 
 ```json
 {
@@ -176,7 +178,7 @@ Each rename goes through `/rename`, which adds a short "Session renamed to: …"
   - the conversation's messages and tool calls, through the mods API, to tell running background work, and Claude Code's list of the session's agents; for a command a subagent put in the background, that subagent's transcript (`<session id>/subagents/agent-<id>.jsonl` beside the session's), searched for its end notice;
   - the environment variables `CLAUDE_CONFIG_DIR`, `HOME` and `USERPROFILE`, to find the config folder;
   - with topic on, the paths your tools touch, a listing of the session's folder, and checks for `.git` folders above those paths.
-- **Keeps:** on disk, in its store, the time of each session's last model check for a topic, so a restart can't call the model sooner, forgotten after 90 days, and the mark and topic options it ran with (the last five sets), so a name built under older options is still read right after you change them; and, while a session's name is marked, a small file for the optional wake hook, `<config>/nametag/wake/<session id>` (the marked name and the name without the mark), emptied (not deleted) when the mark comes off. Everything else (your name under the mark, the level, the topic, the last activity, running background work, `/topic off`) is worked out from the session and its transcript each time it is needed.
+- **Keeps:** on disk, in its store, the time of each session's last model check for a topic, so a restart can't call the model sooner, forgotten after 90 days, and the mark and topic options it ran with (the last five sets), so a name built under older options is still read right after you change them; and, while a session's name is marked, a small file for the optional wake hook, `<config>/nametag/wake/<session id>` (the marked name and the name without the mark), emptied when the mark comes off and deleted (through `rm`, so not on Windows) at the next start once it has been untouched for 90 days. Everything else (your name under the mark, the level, the topic, the last activity, running background work, `/topic off`) is worked out from the session and its transcript each time it is needed.
 - **Sends, only with topic on and only when the files don't name a project:** up to your last ten prompts and four of Claude's replies (600 characters each) and the current topic, to `topic_model`, through your session's own client and account. A secret pasted near the start of a prompt would be in that request, as it already is in the conversation. Tool output and file contents are never sent. It makes no other network calls.
 
 ## Known limits
@@ -195,18 +197,19 @@ The mod writes what goes wrong (a transcript it can't find, a model call refused
 
 ## Update and uninstall
 
-To update: `claude plugin marketplace update cc-mod-nametag`, then `claude plugin update nametag@cc-mod-nametag`, and restart your sessions (or run `/reload-plugins` in them).
+To update: `claude plugin marketplace update cc-mod-nametag`, then `claude plugin update nametag@cc-mod-nametag`, and restart your sessions (or run `/reload-plugins` in them). If you use the [wake hook](#wake-hook-optional), download its script again from the new version's tag: it is a copy and doesn't update with the mod.
 
-To uninstall: `/plugin uninstall nametag`, or `claude plugin uninstall nametag`, then `claude plugin marketplace remove cc-mod-nametag` if you added the marketplace only for it. A session that is marked, or has a topic, at that moment keeps it: `/rename` it once to clear it.
+To uninstall: `/plugin uninstall nametag`, or `claude plugin uninstall nametag`, then `claude plugin marketplace remove cc-mod-nametag` if you added the marketplace only for it. A session that is marked, or has a topic, at that moment keeps it: `/rename` it once to clear it. If you installed the wake hook, also remove its `UserPromptSubmit` entry from your settings, delete `~/.claude/hooks/nametag-wake.sh`, and delete the folder `<config>/nametag/` (`~/.claude/nametag/` unless `CLAUDE_CONFIG_DIR` is set), where the mod kept the hook's files.
 
 ## Development
 
 ```
 claude plugin validate .
 claude plugin test .
+sh extras/wake-hook.test.sh
 ```
 
-Run them from the repository with `claude` on your `PATH`; `test` needs a writable working directory and no network access. The tests in `nametag.test.ts` run against a fake transcript and a mocked clock.
+Run them from the repository with `claude` on your `PATH`; `test` needs a writable working directory and no network access. The tests in `nametag.test.ts` run against a fake transcript and a mocked clock; `extras/wake-hook.test.sh` tests the wake hook script on its own.
 
 `tsconfig.json` points at the mods API types in `.claude-plugin/types/`. Claude Code writes them there when it loads the mod (for example with `claude --plugin-dir .`), so they aren't in the repo. Until then, only your editor's type checking misses them; `validate` and `test` work without them.
 
